@@ -1,51 +1,60 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, get } from 'node:http'
 import { createConnection } from 'node:net'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { spawn } from 'node:child_process'
-import { settings, xrayConfig, subscription } from '../config.js'
+import { settings, xrayConfig, originalSubscription, subscription } from '../config.js'
 import { httpService } from '../index.js'
 
-const env = { ARGO_DOMAIN: 'ip.example.org', UUID: randomUUID() }
+const randomSeed = () => randomBytes(32).toString('base64url')
+const env = { ARGO_DOMAIN: 'ip.example.org', PROFILE_SEED: randomSeed(), UUID: randomUUID() }
 const decode = s => Buffer.from(s, 'base64').toString()
 const records = c => decode(subscription(c)).split('\n')
 const local = '127.0.0.1'
 
-test('legacy environment produces exactly the three labelled WS/TLS profiles', () => {
+test('subscription contains three encrypted profiles with stable independent IDs', () => {
   const c = settings(env)
-  const [vl, vm, tr] = records(c)
-  assert.equal(records(c).length, 3)
+  const lines = records(c)
+  assert.equal(lines.length, 3)
   assert.equal(c.subHost, 'sub.example.org')
   assert.equal(c.servicePort, 3000)
   assert.equal(c.tunnelPort, 8001)
-  for (const [raw, i] of [[vl, 0], [tr, 2]]) {
+  assert.deepEqual(lines, records(settings({ ...env, ARGO_AUTH: 'rotated', UUID: randomUUID() })))
+  assert.deepEqual(c.profiles.map(p => [p.network, p.port]), [['xhttp', 443], ['xhttp', 8443], ['ws', 443]])
+  assert.equal(new Set(c.profiles.map(x => x.id)).size, 3)
+  for (const [i, raw] of lines.entries()) {
     const u = new URL(raw)
     const p = c.profiles[i]
-    assert.equal(u.protocol, p.protocol + ':')
+    const transport = c.transports[p.network]
+    assert.equal(u.protocol, 'vless:')
     assert.equal(decodeURIComponent(u.hash.slice(1)), p.label)
-    assert.equal(u.username, env.UUID)
+    assert.equal(u.username, p.id)
     assert.equal(u.hostname, c.edge)
-    assert.equal(u.port, i === 0 ? '8443' : '443')
-    for (const [name, value] of Object.entries({ sni: c.domain, host: c.domain,
-      path: p.path + '?ed=2560', type: 'ws', security: 'tls', fp: 'firefox' })) {
+    assert.equal(Number(u.port), p.port)
+    assert.equal(u.searchParams.get('mode'), p.network === 'xhttp' ? 'packet-up' : null)
+    for (const [name, value] of Object.entries({ sni: c.domain, host: c.domain, encryption: transport.encryption,
+      path: transport.path, type: p.network, security: 'tls', fp: 'firefox' })) {
       assert.equal(u.searchParams.get(name), value)
     }
   }
-  const conf = JSON.parse(decode(vm.slice('vmess://'.length)))
-  assert.deepEqual([conf.ps, conf.add, conf.port, conf.id, conf.path, conf.sni, conf.net, conf.tls],
-    [c.profiles[1].label, c.edge, '443', env.UUID, '/vmess-argo?ed=2560', c.domain, 'ws', 'tls'])
+  const all = lines.join('\n')
+  for (const value of [env.UUID, env.PROFILE_SEED, ...Object.values(c.transports).map(x => x.decryption.split('.').at(-1))]) {
+    assert.ok(!all.includes(value))
+  }
 })
 
-test('credentials are configurable per protocol and invalid values fail closed', () => {
-  const c = settings({ ...env, TROJAN_KEY: randomUUID(), VMESS_KEY: randomUUID() })
-  assert.equal(new Set(c.profiles.map(x => x.secret)).size, 3)
+test('key rotation changes public keys and IDs, no fallback to public credentials', () => {
+  const c = settings(env)
+  const other = settings({ ...env, PROFILE_SEED: randomSeed() })
+  assert.notEqual(c.transports.xhttp.encryption, other.transports.xhttp.encryption)
+  assert.notEqual(c.profiles[0].id, other.profiles[0].id)
   const config = xrayConfig(c)
   assert.ok(config.inbounds.every(i => i.listen === local))
   assert.ok(config.outbounds[0].settings.firewall[0].ip.includes('169.254.0.0/16'))
-  assert.throws(() => settings({ ARGO_DOMAIN: env.ARGO_DOMAIN }))
+  assert.throws(() => settings({ ...env, PROFILE_SEED: env.UUID }))
   assert.throws(() => settings({ ...env, PORT: '8001' }))
   assert.throws(() => settings({ ...env, ARGO_DOMAIN: 'bad/path' }))
 })
@@ -57,9 +66,9 @@ async function serve(t, server) {
   return server.address().port
 }
 
-function read(port, path, host, method = 'GET') {
+function read(port, path, host, method = 'GET', accept = '*/*') {
   return new Promise((resolve, reject) => {
-    const req = get({ hostname: local, port, path, method, headers: { Host: host }, agent: false }, res => {
+    const req = get({ hostname: local, port, path, method, headers: { Host: host, Accept: accept }, agent: false }, res => {
       let body = ''
       res.on('data', d => { body += d })
       res.once('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
@@ -76,7 +85,9 @@ test('original subscription route, host isolation, no caching and safe health ch
   const port = await serve(t, httpService(c))
   const feed = await read(port, c.subPath, c.subHost)
   assert.equal(feed.status, 200)
-  assert.equal(feed.body, subscription(c))
+  assert.equal(feed.body, originalSubscription(c))
+  const preview = await read(port, c.subPath, c.subHost, 'GET', 'application/vnd.xray.preview')
+  assert.equal(preview.body, subscription(c))
   assert.match(feed.headers['cache-control'], /no-store/)
   assert.equal((await read(port, '/healthz', 'example.org')).body, 'OK')
   assert.equal((await read(port, c.subPath, 'other.example.org')).status, 404)
@@ -104,7 +115,7 @@ async function startCore(t, config, port) {
 
 // Optional integration test. Both cores and the synthetic destination stay on loopback.
 test('Xray to Xray data exchange over all three paths', { skip: !process.env.XRAY_EXE }, async t => {
-  const c = settings({ ...env, ARGO_PORT: '14801', VMESS_KEY: randomUUID(), TROJAN_KEY: randomUUID() })
+  const c = settings({ ...env, ARGO_PORT: '14801' })
   const endpoint = await serve(t, createServer((req, res) => res.end('local reply')))
   const server = xrayConfig(c)
   // Allow the test-only loopback HTTP server. Production denies private destinations.
@@ -113,19 +124,20 @@ test('Xray to Xray data exchange over all three paths', { skip: !process.env.XRA
   await startCore(t, server, c.tunnelPort)
   for (const [i, p] of c.profiles.entries()) {
     const clientPort = 14811 + i
+    const u = new URL(records(c)[i])
+    const q = Object.fromEntries(u.searchParams)
     const outbound = {
-      protocol: p.protocol,
-      settings: {
-        address: local, port: c.tunnelPort,
-        ...(p.protocol === 'trojan' ? { password: p.secret } : { id: p.secret }),
-        ...(p.protocol === 'vless' ? { encryption: 'none' } : {}),
-        ...(p.protocol === 'vmess' ? { security: 'auto' } : {})
-      },
-      streamSettings: { network: 'ws', wsSettings: { host: c.domain, path: p.path + '?ed=2560' } }
+      protocol: u.protocol.slice(0, -1),
+      settings: { address: local, port: c.tunnelPort, id: u.username, encryption: q.encryption },
+      streamSettings: {
+        network: q.type, [q.type + 'Settings']: { host: q.host, path: q.path, mode: q.mode }
+      }
     }
     await startCore(t, { log: { loglevel: 'none' },
       inbounds: [{ listen: local, port: clientPort, protocol: 'http' }], outbounds: [outbound] }, clientPort)
-    const result = await read(clientPort, 'http://example.org/check', 'example.org')
-    assert.equal(result.body, 'local reply', p.protocol)
+    for (let request = 0; request < 2; request++) {
+      const result = await read(clientPort, 'http://example.org/check', 'example.org')
+      assert.equal(result.body, 'local reply', p.label)
+    }
   }
 })

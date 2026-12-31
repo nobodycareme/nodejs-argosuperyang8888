@@ -3,12 +3,13 @@ import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-import { settings, subscription, xrayConfig } from './config.js'
+import { settings, originalSubscription, subscription, xrayConfig } from './config.js'
 
 const localAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 export function httpService(config) {
-  const payload = subscription(config)
+  const payload = originalSubscription(config)
+  const preview = subscription(config)
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, (request, response) => {
     response.setHeader('Content-Type', 'text/plain; charset=utf-8')
     response.setHeader('Cache-Control', 'private, no-store, max-age=0')
@@ -27,7 +28,8 @@ export function httpService(config) {
         hostname !== config.subHost || path !== config.subPath) {
       return send(404, 'Not found')
     }
-    send(200, payload)
+    response.setHeader('Vary', 'Accept')
+    send(200, request.headers.accept === 'application/vnd.xray.preview' ? preview : payload)
   })
   server.maxConnections = 64
   server.maxRequestsPerSocket = 100
@@ -87,8 +89,9 @@ async function main() {
       proc.stdin.end(input)
     }
   }
-  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(xrayConfig(config)))
-  const ports = [config.tunnelPort, ...config.profiles.map(p => p.local)]
+  const core = xrayConfig(config)
+  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(core))
+  const ports = core.inbounds.map(i => i.port)
   for (let attempt = 0; attempt < 80; attempt++) {
     if (stopping) return
     if ((await Promise.all(ports.map(checkPort))).every(Boolean)) {
