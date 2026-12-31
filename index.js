@@ -3,13 +3,12 @@ import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-import { settings, originalSubscription, subscription, xrayConfig } from './config.js'
+import { settings, subscription, xrayConfig } from './config.js'
 
 const localAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 export function httpService(config) {
-  const payload = originalSubscription(config)
-  const preview = subscription(config)
+  const payload = subscription(config)
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, (request, response) => {
     response.setHeader('Content-Type', 'text/plain; charset=utf-8')
     response.setHeader('Cache-Control', 'private, no-store, max-age=0')
@@ -28,8 +27,7 @@ export function httpService(config) {
         hostname !== config.subHost || path !== config.subPath) {
       return send(404, 'Not found')
     }
-    response.setHeader('Vary', 'Accept')
-    send(200, request.headers.accept === 'application/vnd.xray.preview' ? preview : payload)
+    send(200, payload)
   })
   server.maxConnections = 64
   server.maxRequestsPerSocket = 100
@@ -89,12 +87,10 @@ async function main() {
       proc.stdin.end(input)
     }
   }
-  const core = xrayConfig(config)
-  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(core))
-  const ports = core.inbounds.map(i => i.port)
+  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(xrayConfig(config)))
   for (let attempt = 0; attempt < 80; attempt++) {
     if (stopping) return
-    if ((await Promise.all(ports.map(checkPort))).every(Boolean)) {
+    if (await checkPort(config.tunnelPort)) {
       if (stopping) return
       start('cloudflared', ['tunnel', '--no-autoupdate', '--protocol', 'http2',
         '--loglevel', 'error', '--metrics', '127.0.0.1:0', 'run'], { TUNNEL_TOKEN: token })
