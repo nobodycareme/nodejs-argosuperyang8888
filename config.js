@@ -68,7 +68,11 @@ export function settings(env) {
   const servicePort = port(env.PORT || 3000)
   const tunnelPort = port(env.ARGO_PORT || 8001)
   const { clientId, encryption, decryption } = keyMaterial(env, domain)
-  if (servicePort === tunnelPort) throw Error('Listener port collision')
+  const xhttpPort = 13004
+  const wsPort = 13005
+  if (new Set([servicePort, tunnelPort, xhttpPort, wsPort]).size !== 4) {
+    throw Error('Listener port collision')
+  }
   // Client-to-edge protocols. The same XHTTP listener accepts all three
   // over the existing HTTP tunnel, including HTTP/3 clients at the edge.
   const profiles = [
@@ -79,31 +83,64 @@ export function settings(env) {
     alpn, port, label: 'Koyeb 美国出口 · XHTTP ' + alpn.toUpperCase() + ' ' + port,
     id: clientId(alpn + '/' + port)
   }))
+  // Shadowrocket can use the existing H2 accounts and an independent WS
+  // connection via the public hostname, so DNS can also supply IPv6.
+  const mobileWs = { id: clientId('mobile/ws/443'), path: '/mobile-ws', port: 443 }
   return {
     domain, subHost, edge, subPath: '/' + subPath, servicePort, tunnelPort,
-    path: '/xhttp', profiles, encryption, decryption
+    path: '/xhttp', profiles, encryption, decryption, xhttpPort, wsPort, mobileWs
   }
 }
 
-export function subscription({ domain, edge, profiles, path, encryption }) {
-  const records = profiles.map(({ alpn, label, id, port }) => {
+export function subscription(config, mobile = false) {
+  const { domain, edge, profiles, path, encryption, mobileWs } = config
+  function uri({ id, port, label }, address, params) {
+    return 'vless://' + id + '@' + address + ':' + port + '?' + params + '#' + encodeURIComponent(label)
+  }
+  function xhttp(profile, label) {
     const params = new URLSearchParams({
-      encryption, security: 'tls', sni: domain, fp: 'firefox', alpn,
+      encryption, security: 'tls', sni: domain, ...(!mobile && { fp: 'firefox' }), alpn: profile.alpn,
       type: 'xhttp', host: domain, path, mode: 'packet-up'
     })
-    return 'vless://' + id + '@' + edge + ':' + port + '?' + params + '#' + encodeURIComponent(label)
+    return uri({ ...profile, label }, edge, params)
+  }
+  if (!mobile) return b64(profiles.map(p => xhttp(p, p.label)).join('\n'))
+
+  const phone = 'Koyeb 美国出口 · 手机 '
+  const h2 = port => profiles.find(p => p.alpn === 'h2' && p.port === port)
+  const ws = new URLSearchParams({
+    encryption, security: 'tls', sni: domain, alpn: 'http/1.1',
+    type: 'ws', host: domain, path: mobileWs.path
   })
-  return b64(records.join('\n'))
+  return b64([
+    xhttp(h2(443), phone + 'A · H2 443'),
+    uri({ ...mobileWs, label: phone + 'B · WS 自动' }, domain, ws),
+    xhttp(h2(8443), phone + 'C · H2 8443')
+  ].join('\n'))
 }
 
-export function xrayConfig({ profiles, tunnelPort, path, decryption }) {
+export function xrayConfig({ profiles, tunnelPort, xhttpPort, wsPort, mobileWs, path, decryption }) {
+  // Only the tunnel reaches this socket. No raw VLESS users are accepted.
+  // A WS upgrade uses its own connection. XHTTP appends session and sequence
+  // numbers to its URL, so the XHTTP listener performs its own path check.
+  const listeners = [{
+    listen: loopback, port: tunnelPort, protocol: 'vless',
+    settings: { clients: [], decryption: 'none', fallbacks: [
+      { path: mobileWs.path, dest: loopback + ':' + wsPort },
+      { dest: loopback + ':' + xhttpPort }
+    ] }
+  }, {
+    listen: loopback, port: xhttpPort, protocol: 'vless',
+    settings: { clients: profiles.map(({ id }) => ({ id })), decryption },
+    streamSettings: { network: 'xhttp', xhttpSettings: { path, mode: 'packet-up' } }
+  }, {
+    listen: loopback, port: wsPort, protocol: 'vless',
+    settings: { clients: [{ id: mobileWs.id }], decryption },
+    streamSettings: { network: 'ws', wsSettings: { path: mobileWs.path } }
+  }]
   return {
     log: { loglevel: 'none', access: 'none' },
-    inbounds: [{
-      listen: loopback, port: tunnelPort, protocol: 'vless',
-      settings: { clients: profiles.map(({ id }) => ({ id })), decryption },
-      streamSettings: { network: 'xhttp', xhttpSettings: { path, mode: 'packet-up' } }
-    }],
+    inbounds: listeners,
     outbounds: [{
       protocol: 'freedom',
       streamSettings: { sockopt: { domainStrategy: 'ForceIPv4v6' } },

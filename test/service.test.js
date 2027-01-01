@@ -12,7 +12,7 @@ import { httpService } from '../index.js'
 const randomSeed = () => randomBytes(32).toString('base64url')
 const env = { ARGO_DOMAIN: 'ip.example.org', PROFILE_SEED: randomSeed(), UUID: randomUUID() }
 const decode = s => Buffer.from(s, 'base64').toString()
-const records = c => decode(subscription(c)).split('\n')
+const records = (c, mobile = false) => decode(subscription(c, mobile)).split('\n')
 const local = '127.0.0.1'
 
 test('subscription contains three encrypted profiles with stable independent IDs', () => {
@@ -57,6 +57,8 @@ test('key rotation changes public keys and IDs, no fallback to public credential
   assert.throws(() => settings({ ...env, PROFILE_SEED: '' }))
   assert.throws(() => settings({ ...env, PROFILE_SEED: env.UUID }))
   assert.throws(() => settings({ ...env, PORT: '8001' }))
+  assert.throws(() => settings({ ...env, ARGO_PORT: '13004' }))
+  assert.throws(() => settings({ ...env, PORT: '13005' }))
   assert.throws(() => settings({ ...env, ARGO_DOMAIN: 'bad/path' }))
 })
 
@@ -70,6 +72,30 @@ test('TLS-only deployment uses the existing client credential strictly for clien
   }
 })
 
+test('mobile profiles keep TLS, support both regular H2 ports and a DNS based WSS fallback', () => {
+  const c = settings(env)
+  const lines = records(c, true)
+  assert.equal(lines.length, 3)
+  const uris = lines.map(x => new URL(x))
+  assert.equal(new Set(uris.map(u => u.username)).size, 3)
+  assert.deepEqual(uris.map(u => [u.hostname, u.port, u.searchParams.get('type'), u.searchParams.get('alpn')]),
+    [[c.edge, '443', 'xhttp', 'h2'], [c.domain, '443', 'ws', 'http/1.1'], [c.edge, '8443', 'xhttp', 'h2']])
+  for (const [index, u] of uris.entries()) {
+    const ws = index === 1
+    const q = u.searchParams
+    assert.equal(u.protocol, 'vless:')
+    assert.match(decodeURIComponent(u.hash.slice(1)), /手机 [ABC]/)
+    assert.equal(q.get('security'), 'tls')
+    assert.equal(q.get('encryption'), c.encryption)
+    assert.equal(q.get('path'), ws ? c.mobileWs.path : c.path)
+    assert.equal(q.get('mode'), ws ? null : 'packet-up')
+    assert.equal(q.get('host'), c.domain)
+    assert.equal(q.get('sni'), c.domain)
+    assert.equal(q.has('fp') || q.has('allowInsecure'), false)
+  }
+  assert.ok(!decode(subscription(c, true)).includes(c.decryption.split('.').at(-1)))
+})
+
 async function serve(t, server) {
   server.listen(0, local)
   await once(server, 'listening')
@@ -77,9 +103,9 @@ async function serve(t, server) {
   return server.address().port
 }
 
-function read(port, path, host, method = 'GET') {
+function read(port, path, host, method = 'GET', agent = 'v2rayN') {
   return new Promise((resolve, reject) => {
-    const req = get({ hostname: local, port, path, method, headers: { Host: host }, agent: false }, res => {
+    const req = get({ hostname: local, port, path, method, headers: { Host: host, 'User-Agent': agent }, agent: false }, res => {
       let body = ''
       res.on('data', d => { body += d })
       res.once('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
@@ -97,6 +123,15 @@ test('original subscription route, host isolation, no caching and safe health ch
   const feed = await read(port, c.subPath, c.subHost)
   assert.equal(feed.status, 200)
   assert.equal(feed.body, subscription(c))
+  assert.equal(feed.headers.vary, 'User-Agent')
+  for (const ua of ['Shadowrocket/1.0 CFNetwork Darwin', 'shadowrocket', 'ShadowRocket/2']) {
+    const mobile = await read(port, c.subPath, c.subHost, 'GET', ua)
+    assert.equal(mobile.status, 200)
+    assert.equal(mobile.body, subscription(c, true))
+    assert.match(mobile.headers['cache-control'], /no-store/)
+    assert.equal((await read(port, c.subPath, 'other.example.org', 'GET', ua)).status, 404)
+  }
+  assert.equal((await read(port, c.subPath, c.subHost)).body, feed.body)
   assert.match(feed.headers['cache-control'], /no-store/)
   assert.equal((await read(port, '/healthz', 'example.org')).body, 'OK')
   assert.equal((await read(port, c.subPath, 'other.example.org')).status, 404)
@@ -131,9 +166,9 @@ async function exerciseCore(t, seed) {
   server.outbounds[0].settings.redirect = local + ':' + endpoint
   server.outbounds[0].settings.firewall.unshift({ action: 'allow', ip: [local], port: endpoint })
   await startCore(t, server, c.tunnelPort)
-  for (const [i, p] of c.profiles.entries()) {
+  for (const [i, link] of [...records(c), ...records(c, true)].entries()) {
     const clientPort = 14811 + i
-    const u = new URL(records(c)[i])
+    const u = new URL(link)
     const q = Object.fromEntries(u.searchParams)
     const outbound = {
       protocol: u.protocol.slice(0, -1),
@@ -146,12 +181,12 @@ async function exerciseCore(t, seed) {
       inbounds: [{ listen: local, port: clientPort, protocol: 'http' }], outbounds: [outbound] }, clientPort)
     for (let request = 0; request < 2; request++) {
       const result = await read(clientPort, 'http://example.org/check', 'example.org')
-      assert.equal(result.body, 'local reply', p.label)
+      assert.equal(result.body, 'local reply', decodeURIComponent(u.hash.slice(1)))
     }
   }
 }
 
-test('Xray to Xray for all three client IDs', { skip: !process.env.XRAY_EXE }, async t => {
+test('Xray to Xray for desktop and phone subscription profiles', { skip: !process.env.XRAY_EXE }, async t => {
   await t.test('with VLESS Encryption', sub => exerciseCore(sub, env.PROFILE_SEED))
   await t.test('with TLS terminated at the trusted local connector', sub => exerciseCore(sub))
 })

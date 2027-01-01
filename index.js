@@ -9,6 +9,7 @@ const localAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 export function httpService(config) {
   const payload = subscription(config)
+  const mobile = subscription(config, true)
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, (request, response) => {
     response.setHeader('Content-Type', 'text/plain; charset=utf-8')
     response.setHeader('Cache-Control', 'private, no-store, max-age=0')
@@ -27,7 +28,10 @@ export function httpService(config) {
         hostname !== config.subHost || path !== config.subPath) {
       return send(404, 'Not found')
     }
-    send(200, payload)
+    // Content negotiation only. A user agent never grants access.
+    response.setHeader('Vary', 'User-Agent')
+    const shadowrocket = /\bShadowrocket\b/i.test(request.headers['user-agent'] || '')
+    send(200, shadowrocket ? mobile : payload)
   })
   server.maxConnections = 64
   server.maxRequestsPerSocket = 100
@@ -87,10 +91,12 @@ async function main() {
       proc.stdin.end(input)
     }
   }
-  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(xrayConfig(config)))
+  const core = xrayConfig(config)
+  start('xray', ['run', '-config', 'stdin:'], {}, JSON.stringify(core))
+  const ports = core.inbounds.map(i => i.port)
   for (let attempt = 0; attempt < 80; attempt++) {
     if (stopping) return
-    if (await checkPort(config.tunnelPort)) {
+    if ((await Promise.all(ports.map(checkPort))).every(Boolean)) {
       if (stopping) return
       start('cloudflared', ['tunnel', '--no-autoupdate', '--protocol', 'http2',
         '--loglevel', 'error', '--metrics', '127.0.0.1:0', 'run'], { TUNNEL_TOKEN: token })
