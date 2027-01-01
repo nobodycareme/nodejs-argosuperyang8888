@@ -83,9 +83,11 @@ export function settings(env) {
     alpn, port, label: 'Koyeb 美国出口 · XHTTP ' + alpn.toUpperCase() + ' ' + port,
     id: clientId(alpn + '/' + port)
   }))
-  // Shadowrocket can use the existing H2 accounts and an independent WS
-  // connection via the public hostname, so DNS can also supply IPv6.
-  const mobileWs = { id: clientId('mobile/ws/443'), path: '/mobile-ws', port: 443 }
+  // Keep a second edge for the WS mobile fallback. TLS and HTTP always
+  // authenticate and route to the configured service hostname.
+  const mobileEdge = env.MOBILE_EDGE_IP || '104.20.31.27'
+  if (!isIPv4(mobileEdge)) throw Error('Invalid MOBILE_EDGE_IP')
+  const mobileWs = { id: clientId('mobile/ws/443'), path: '/mobile-ws', port: 443, address: mobileEdge }
   return {
     domain, subHost, edge, subPath: '/' + subPath, servicePort, tunnelPort,
     path: '/xhttp', profiles, encryption, decryption, xhttpPort, wsPort, mobileWs
@@ -114,7 +116,7 @@ export function subscription(config, mobile = false) {
   })
   return b64([
     xhttp(h2(443), phone + 'A · H2 443'),
-    uri({ ...mobileWs, label: phone + 'B · WS 自动' }, domain, ws),
+    uri({ ...mobileWs, label: phone + 'B · WS 443' }, mobileWs.address, ws),
     xhttp(h2(8443), phone + 'C · H2 8443')
   ].join('\n'))
 }

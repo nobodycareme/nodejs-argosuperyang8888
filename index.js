@@ -7,6 +7,8 @@ import { settings, subscription, xrayConfig } from './config.js'
 
 const localAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
+const shadowrocketClient = /\bShadowrocket\b/i
+
 export function httpService(config) {
   const payload = subscription(config)
   const mobile = subscription(config, true)
@@ -30,7 +32,7 @@ export function httpService(config) {
     }
     // Content negotiation only. A user agent never grants access.
     response.setHeader('Vary', 'User-Agent')
-    const shadowrocket = /\bShadowrocket\b/i.test(request.headers['user-agent'] || '')
+    const shadowrocket = shadowrocketClient.test(request.headers['user-agent'] || '')
     send(200, shadowrocket ? mobile : payload)
   })
   server.maxConnections = 64

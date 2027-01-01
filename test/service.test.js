@@ -72,14 +72,19 @@ test('TLS-only deployment uses the existing client credential strictly for clien
   }
 })
 
-test('mobile profiles keep TLS, support both regular H2 ports and a DNS based WSS fallback', () => {
+test('mobile profiles keep TLS, support both regular H2 ports and a separate WSS edge', () => {
   const c = settings(env)
   const lines = records(c, true)
   assert.equal(lines.length, 3)
   const uris = lines.map(x => new URL(x))
   assert.equal(new Set(uris.map(u => u.username)).size, 3)
   assert.deepEqual(uris.map(u => [u.hostname, u.port, u.searchParams.get('type'), u.searchParams.get('alpn')]),
-    [[c.edge, '443', 'xhttp', 'h2'], [c.domain, '443', 'ws', 'http/1.1'], [c.edge, '8443', 'xhttp', 'h2']])
+    [[c.edge, '443', 'xhttp', 'h2'], [c.mobileWs.address, '443', 'ws', 'http/1.1'], [c.edge, '8443', 'xhttp', 'h2']])
+  assert.notEqual(c.mobileWs.address, c.edge)
+  const alt = settings({ ...env, MOBILE_EDGE_IP: '192.0.2.7' })
+  assert.equal(new URL(records(alt, true)[1]).hostname, '192.0.2.7')
+  assert.equal(subscription(alt), subscription(c))
+  assert.throws(() => settings({ ...env, MOBILE_EDGE_IP: 'bad/host' }))
   for (const [index, u] of uris.entries()) {
     const ws = index === 1
     const q = u.searchParams
