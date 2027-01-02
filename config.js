@@ -79,8 +79,8 @@ export function settings(env) {
     { alpn: 'h3', port: 443 },
     { alpn: 'h2', port: 443 },
     { alpn: 'h2', port: 8443 }
-  ].map(({ alpn, port }) => ({
-    alpn, port, label: 'Koyeb 美国出口 · XHTTP ' + alpn.toUpperCase() + ' ' + port,
+  ].map(({ alpn, port }, index) => ({
+    alpn, port, label: '美国华盛顿' + (index + 1) + '号',
     id: clientId(alpn + '/' + port)
   }))
   // Keep a second edge for the WS mobile fallback. TLS and HTTP always

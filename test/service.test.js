@@ -24,6 +24,8 @@ test('subscription contains three encrypted profiles with stable independent IDs
   assert.equal(c.tunnelPort, 8001)
   assert.deepEqual(lines, records(settings({ ...env, ARGO_AUTH: 'rotated', UUID: randomUUID() })))
   assert.deepEqual(c.profiles.map(p => [p.alpn, p.port]), [['h3', 443], ['h2', 443], ['h2', 8443]])
+  assert.deepEqual(lines.map(line => decodeURIComponent(new URL(line).hash.slice(1))),
+    ['美国华盛顿1号', '美国华盛顿2号', '美国华盛顿3号'])
   assert.equal(new Set(c.profiles.map(x => x.id)).size, 3)
   for (const [i, raw] of lines.entries()) {
     const u = new URL(raw)
